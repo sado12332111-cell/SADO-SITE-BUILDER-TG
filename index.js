@@ -6,13 +6,13 @@ import crypto from 'crypto';
 
 const app = express();
 const PORT = process.env.PORT || 3000;
-const BASE_URL = process.env.PUBLIC_URL || 'https://sado-site-builder-tg.onrender.com';
-const SITES_DIR = '/tmp/sado-sites';
 const BOT_TOKEN = process.env.BOT_TOKEN;
+const CUSTOM_HOST = (process.env.SITE_HOST || '').replace(/^https?:\/\//, '').replace(/\/+$/, '');
 
-fs.mkdirSync(SITES_DIR, { recursive: true });
+const ROOT_DIR = path.resolve('/tmp/sado-sites');
+fs.mkdirSync(ROOT_DIR, { recursive: true });
 
-// chatId -> { slug, title, files: { [relPath]: content } }
+// chatId -> { slug, title, step: null | 'wait_name' | 'wait_code', pendingName: '', files: {} }
 const drafts = new Map();
 
 function sanitizeRelPath(raw) {
@@ -25,14 +25,36 @@ function sanitizeRelPath(raw) {
 }
 
 function makeSlug(title) {
-  const clean = String(title || 'sayt')
+  const clean = String(title || 'site')
     .toLowerCase()
-    .replace(/[^a-z0-9əüöğıçş\s-]/gi, '')
-    .trim()
-    .replace(/\s+/g, '-')
-    .slice(0, 28);
+    .replace(/[^a-z0-9_-]/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '')
+    .slice(0, 24);
   const id = crypto.randomBytes(2).toString('hex');
-  return `${clean || 'sayt'}-${id}`;
+  return `${clean || 'site'}-${id}`;
+}
+
+function getBaseUrl(req) {
+  if (CUSTOM_HOST) return `https://${CUSTOM_HOST}`;
+  const proto = req.headers['x-forwarded-proto'] || req.protocol || 'https';
+  const host = req.headers['x-forwarded-host'] || req.get('host');
+  return `${proto}://${host}`;
+}
+
+function getContentType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  const map = {
+    '.html': 'text/html; charset=utf-8',
+    '.htm': 'text/html; charset=utf-8',
+    '.css': 'text/css; charset=utf-8',
+    '.js': 'application/javascript; charset=utf-8',
+    '.mjs': 'application/javascript; charset=utf-8',
+    '.json': 'application/json; charset=utf-8',
+    '.svg': 'image/svg+xml',
+    '.txt': 'text/plain; charset=utf-8',
+  };
+  return map[ext] || 'application/octet-stream';
 }
 
 function validateFile(relPath, content) {
@@ -49,12 +71,10 @@ function validateFile(relPath, content) {
 
   if (ext === '.js' || ext === '.mjs') {
     try {
-      // Syntax-only check without executing code
       new vm.Script(content, { filename: relPath });
       return null;
     } catch (err) {
-      const loc = err.stack ? err.stack.split('\n').slice(0, 3).join(' | ') : err.message;
-      return `${relPath} (JS Syntax): ${loc}`;
+      return `${relPath} (JS Syntax): ${err.message}`;
     }
   }
 
@@ -62,36 +82,11 @@ function validateFile(relPath, content) {
     const openScript = (content.match(/<script\b[^>]*>/gi) || []).length;
     const closeScript = (content.match(/<\/script>/gi) || []).length;
     if (openScript !== closeScript) {
-      return `${relPath} (HTML): <script> və </script> sayı uyğun gəlmir (${openScript} vs ${closeScript})`;
-    }
-    const openStyle = (content.match(/<style\b[^>]*>/gi) || []).length;
-    const closeStyle = (content.match(/<\/style>/gi) || []).length;
-    if (openStyle !== closeStyle) {
-      return `${relPath} (HTML): <style> və </style> sayı uyğun gəlmir (${openStyle} vs ${closeStyle})`;
+      return `${relPath} (HTML): <script> və </script> sayı uyğun deyil`;
     }
   }
 
   return null;
-}
-
-function parseFileBlocks(text) {
-  // Dəstəklənən formatlar:
-  // file: index.js
-  // ```js
-  // ...
-  // ```
-  // və ya:
-  // --- file: package.json ---
-  const results = [];
-  const regex = /(?:---\s*)?(?:create\s+file|file)\s*:\s*([^\n-]+?)(?:\s*---)?\s*\n(?:```[\w-]*\n)?([\s\S]*?)(?:\n```|$)/gi;
-  let match;
-  while ((match = regex.exec(text)) !== null) {
-    const rel = sanitizeRelPath(match[1]);
-    if (rel) {
-      results.push({ rel, content: match[2] });
-    }
-  }
-  return results;
 }
 
 async function tg(method, body = {}) {
@@ -103,48 +98,112 @@ async function tg(method, body = {}) {
   return r.json();
 }
 
-async function downloadTelegramFile(fileId) {
-  const info = await tg('getFile', { file_id: fileId });
-  if (!info.ok || !info.result?.file_path) {
-    throw new Error('Telegram fayl yolu alınmadı');
+function panelKeyboard() {
+  return {
+    inline_keyboard: [
+      [
+        { text: '📁 Fayllar', callback_data: 'files' },
+        { text: '➕ Yeni fayl', callback_data: 'new_file' },
+      ],
+      [
+        { text: '🚀 Yarat', callback_data: 'build' },
+        { text: '🗑 Ləğv et', callback_data: 'cancel' },
+      ],
+    ],
+  };
+}
+
+function serveSiteFile(slug, rawSubPath, res) {
+  const safeSlug = path.basename(slug);
+  const siteDir = path.resolve(ROOT_DIR, safeSlug);
+  if (!fs.existsSync(siteDir)) {
+    return res.status(404).send('Sayt tapılmadı.');
   }
-  const url = `https://api.telegram.org/file/bot${BOT_TOKEN}/${info.result.file_path}`;
-  const res = await fetch(url);
-  if (!res.ok) throw new Error(`Fayl yüklənmədi: HTTP ${res.status}`);
-  return Buffer.from(await res.arrayBuffer()).toString('utf8');
+
+  const rel = sanitizeRelPath(rawSubPath || 'index.html') || 'index.html';
+  let target = path.resolve(siteDir, rel);
+
+  if (!target.startsWith(siteDir)) {
+    return res.status(403).send('İcazə yoxdur.');
+  }
+
+  if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+    target = path.join(target, 'index.html');
+  }
+
+  if (!fs.existsSync(target)) {
+    const fallbackIndex = path.join(siteDir, 'index.html');
+    if (fs.existsSync(fallbackIndex)) {
+      target = fallbackIndex;
+    } else {
+      return res.status(404).send('Fayl tapılmadı.');
+    }
+  }
+
+  res.setHeader('Content-Type', getContentType(target));
+  return res.sendFile(target);
 }
 
 app.get('/health', (_, res) => res.send('ok'));
-
-// Yaradılmış saytın fayllarını servis edir: /p/<slug>/ və ya /p/<slug>/app.js
-app.get('/p/:slug/*', (req, res) => {
-  const safeSlug = path.basename(req.params.slug);
-  const subPath = sanitizeRelPath(req.params[0] || 'index.html');
-  if (!subPath) return res.status(400).send('Yanlış yol.');
-
-  const baseDir = path.join(SITES_DIR, safeSlug);
-  const target = path.join(baseDir, subPath);
-  if (!fs.existsSync(target) || fs.statSync(target).isDirectory()) {
-    return res.status(404).send('Fayl tapılmadı.');
-  }
-  res.sendFile(target);
-});
-
-app.get('/p/:slug', (req, res) => {
-  const safeSlug = path.basename(req.params.slug);
-  const indexPath = path.join(SITES_DIR, safeSlug, 'index.html');
-  if (fs.existsSync(indexPath)) {
-    return res.sendFile(indexPath);
-  }
-  return res.status(404).send('index.html tapılmadı.');
-});
+app.get('/site/:slug', (req, res) => serveSiteFile(req.params.slug, 'index.html', res));
+app.get(/^\/site\/([^/]+)\/(.*)$/, (req, res) => serveSiteFile(req.params[0], req.params[1], res));
 
 app.listen(PORT, () => {
   console.log('HTTP server listening on', PORT);
 });
 
+let lastBaseUrl = '';
 let offset = 0;
 let polling = false;
+
+async function createSiteFromDraft(chatId, draft, baseUrl) {
+  const entries = Object.entries(draft.files);
+  if (!entries.length) {
+    await tg('sendMessage', {
+      chat_id: chatId,
+      text: 'Heç bir fayl əlavə olunmayıb.',
+      reply_markup: panelKeyboard(),
+    });
+    return;
+  }
+
+  const errors = [];
+  for (const [rel, content] of entries) {
+    const err = validateFile(rel, content);
+    if (err) errors.push(err);
+  }
+
+  if (errors.length) {
+    await tg('sendMessage', {
+      chat_id: chatId,
+      text: `❌ Sintaksis xətası — sayt YARADILMADI:\n\n${errors.join('\n').slice(0, 3500)}`,
+      reply_markup: panelKeyboard(),
+    });
+    return;
+  }
+
+  const siteDir = path.resolve(ROOT_DIR, draft.slug);
+  fs.rmSync(siteDir, { recursive: true, force: true });
+  fs.mkdirSync(siteDir, { recursive: true });
+
+  for (const [rel, content] of entries) {
+    const fullPath = path.resolve(siteDir, rel);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, content, 'utf8');
+  }
+
+  drafts.delete(chatId);
+  const url = `${baseUrl || lastBaseUrl}/site/${draft.slug}/`;
+  await tg('sendMessage', {
+    chat_id: chatId,
+    text: `✅ Sayt hazırlandı (${entries.length} fayl)\n${url}`,
+  });
+}
+
+app.use((req, _res, next) => {
+  lastBaseUrl = getBaseUrl(req);
+  next();
+});
 
 async function pollUpdates() {
   if (!BOT_TOKEN || polling) return;
@@ -155,120 +214,102 @@ async function pollUpdates() {
     if (data.ok) {
       for (const upd of data.result || []) {
         offset = upd.update_id + 1;
+
+        if (upd.callback_query) {
+          const cq = upd.callback_query;
+          const chatId = cq.message?.chat?.id;
+          const action = cq.data;
+          await tg('answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
+          if (!chatId) continue;
+
+          const draft = drafts.get(chatId);
+          if (!draft) {
+            await tg('sendMessage', { chat_id: chatId, text: 'Əvvəl /buildsite <ad> yaz.' });
+            continue;
+          }
+
+          if (action === 'files') {
+            const names = Object.keys(draft.files);
+            await tg('sendMessage', {
+              chat_id: chatId,
+              text: names.length ? `Fayllar:\n• ${names.join('\n• ')}` : 'Hələ fayl yoxdur.',
+              reply_markup: panelKeyboard(),
+            });
+          } else if (action === 'new_file') {
+            draft.step = 'wait_name';
+            draft.pendingName = '';
+            await tg('sendMessage', {
+              chat_id: chatId,
+              text: 'Yuxarı xana — faylın adını yaz (məsələn: index.html və ya index.js):',
+            });
+          } else if (action === 'build') {
+            await createSiteFromDraft(chatId, draft, lastBaseUrl);
+          } else if (action === 'cancel') {
+            drafts.delete(chatId);
+            await tg('sendMessage', { chat_id: chatId, text: 'Qaralama silindi.' });
+          }
+          continue;
+        }
+
         const msg = upd.message;
         if (!msg) continue;
         const chatId = msg.chat.id;
         const text = (msg.text || '').trim();
 
-        if (text.startsWith('/start')) {
-          await tg('sendMessage', {
-            chat_id: chatId,
-            text: [
-              'Əmrlər:',
-              '1) /buildsite <ad> — yeni layihə qaralaması açır',
-              '2) Fayl at (document) və ya mətnlə yaz:',
-              '   file: package.json',
-              '   { ... }',
-              '3) /done — sintaksisi yoxlayır, səhv yoxdursa saytı yaradır',
-              '4) /cancel — qaralamanı silir',
-            ].join('\n'),
-          });
-          continue;
-        }
-
         if (/^\/build(\s*site)?(\s|$)/i.test(text)) {
           const title = text.replace(/^\/build(\s*site)?(@\w+)?/i, '').trim() || 'SADO Site';
           const slug = makeSlug(title);
-          drafts.set(chatId, { slug, title, files: {} });
+          drafts.set(chatId, { slug, title, step: null, pendingName: '', files: {} });
           await tg('sendMessage', {
             chat_id: chatId,
-            text: `Qaralama açıldı: ${title} (${slug})\nİndi faylları at və ya "file: index.js" formatında yaz. Bitəndə /done yaz.`,
+            text: `🛠 Panel: ${title}\nFayl əlavə et və ya yarat:`,
+            reply_markup: panelKeyboard(),
           });
           continue;
         }
 
-        if (text.startsWith('/cancel')) {
-          drafts.delete(chatId);
-          await tg('sendMessage', { chat_id: chatId, text: 'Qaralama ləğv edildi.' });
-          continue;
-        }
+        const draft = drafts.get(chatId);
+        if (!draft) continue;
 
-        if (text.startsWith('/done')) {
-          const draft = drafts.get(chatId);
-          if (!draft) {
-            await tg('sendMessage', { chat_id: chatId, text: 'Aktiv qaralama yoxdur. Əvvəl /buildsite <ad> yaz.' });
-            continue;
-          }
-
-          const entries = Object.entries(draft.files);
-          if (entries.length === 0) {
-            await tg('sendMessage', { chat_id: chatId, text: 'Heç bir fayl əlavə edilməyib. Yaratma dayandırıldı.' });
-            continue;
-          }
-
-          const errors = [];
-          for (const [rel, content] of entries) {
-            const err = validateFile(rel, content);
-            if (err) errors.push(err);
-          }
-
-          if (errors.length > 0) {
-            await tg('sendMessage', {
-              chat_id: chatId,
-              text: `❌ Sintaksis xətası tapıldı, sayt YARADILMADI:\n\n${errors.join('\n\n').slice(0, 3500)}`,
-            });
-            continue;
-          }
-
-          const targetDir = path.join(SITES_DIR, draft.slug);
-          fs.rmSync(targetDir, { recursive: true, force: true });
-          fs.mkdirSync(targetDir, { recursive: true });
-
-          for (const [rel, content] of entries) {
-            const fullPath = path.join(targetDir, rel);
-            fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-            fs.writeFileSync(fullPath, content, 'utf8');
-          }
-
-          drafts.delete(chatId);
-          await tg('sendMessage', {
-            chat_id: chatId,
-            text: `✅ Sayt yaradıldı (${entries.length} fayl): ${BASE_URL}/p/${draft.slug}/`,
-          });
-          continue;
-        }
-
-        // Telegram fayl (document) qəbulu
-        if (msg.document) {
-          const draft = drafts.get(chatId);
-          if (!draft) {
-            await tg('sendMessage', { chat_id: chatId, text: 'Əvvəl /buildsite <ad> yaz, sonra fayl at.' });
-            continue;
-          }
-          const rel = sanitizeRelPath(msg.document.file_name);
+        if (draft.step === 'wait_name' && text) {
+          const rel = sanitizeRelPath(text);
           if (!rel) {
-            await tg('sendMessage', { chat_id: chatId, text: 'Fayl adı düzgün deyil.' });
+            await tg('sendMessage', { chat_id: chatId, text: 'Ad səhvdir. Yenidən yaz (məsələn: app.js):' });
             continue;
           }
-          try {
-            const content = await downloadTelegramFile(msg.document.file_id);
-            draft.files[rel] = content;
-            await tg('sendMessage', { chat_id: chatId, text: `Əlavə olundu: ${rel}` });
-          } catch (e) {
-            await tg('sendMessage', { chat_id: chatId, text: `Fayl oxunmadı: ${e.message}` });
-          }
+          draft.pendingName = rel;
+          draft.step = 'wait_code';
+          await tg('sendMessage', {
+            chat_id: chatId,
+            text: `Ad: ${rel}\nİndi aşağıya kodunu/mətnini göndər:`,
+          });
           continue;
         }
 
-        // Mətn daxilində fayl blokları
-        if (text) {
-          const draft = drafts.get(chatId);
-          const blocks = parseFileBlocks(text);
-          if (draft && blocks.length > 0) {
-            for (const b of blocks) draft.files[b.rel] = b.content;
+        if (draft.step === 'wait_code' && text) {
+          const rel = draft.pendingName;
+          draft.files[rel] = text;
+          draft.step = null;
+          draft.pendingName = '';
+          await tg('sendMessage', {
+            chat_id: chatId,
+            text: `💾 Yazıldı: ${rel}`,
+            reply_markup: panelKeyboard(),
+          });
+          continue;
+        }
+
+        if (msg.document) {
+          const rel = sanitizeRelPath(msg.document.file_name);
+          if (!rel) continue;
+          const info = await tg('getFile', { file_id: msg.document.file_id });
+          if (info.ok && info.result?.file_path) {
+            const fileRes = await fetch(`https://api.telegram.org/file/bot${BOT_TOKEN}/${info.result.file_path}`);
+            draft.files[rel] = Buffer.from(await fileRes.arrayBuffer()).toString('utf8');
             await tg('sendMessage', {
               chat_id: chatId,
-              text: `Əlavə olundu: ${blocks.map((b) => b.rel).join(', ')}`,
+              text: `📥 Fayl əlavə olundu: ${rel}`,
+              reply_markup: panelKeyboard(),
             });
           }
         }
