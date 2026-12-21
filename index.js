@@ -1,4 +1,6 @@
 import express from 'express';
+import fs from 'fs';
+import path from 'path';
 import crypto from 'crypto';
 
 const app = express();
@@ -7,6 +9,7 @@ app.use(express.json({ limit: '64kb' }));
 const PORT = process.env.PORT || 3000;
 const BOT_TOKEN = process.env.BOT_TOKEN;
 const ONE_TIME = process.env.ONE_TIME === 'true';
+const STORE_PATH = path.resolve('/tmp/sado-links.json');
 
 const RAW_HOST =
   process.env.SITE_HOST ||
@@ -17,8 +20,27 @@ const BASE_URL = RAW_HOST.startsWith('http')
   ? RAW_HOST.replace(/\/+$/, '')
   : `https://${RAW_HOST.replace(/^\/+/, '').replace(/\/+$/, '')}`;
 
-// code -> { ownerChatId, createdAt, hits }
-const links = new Map();
+function loadLinks() {
+  try {
+    if (!fs.existsSync(STORE_PATH)) return new Map();
+    const raw = JSON.parse(fs.readFileSync(STORE_PATH, 'utf8'));
+    return new Map(Object.entries(raw || {}));
+  } catch {
+    return new Map();
+  }
+}
+
+const links = loadLinks();
+let lastOwnerChatId = null;
+
+function saveLinks() {
+  try {
+    const obj = Object.fromEntries(links.entries());
+    fs.writeFileSync(STORE_PATH, JSON.stringify(obj), 'utf8');
+  } catch (e) {
+    console.error('Save links error:', e.message);
+  }
+}
 
 async function tg(method, body = {}) {
   const r = await fetch(`https://api.telegram.org/bot${BOT_TOKEN}/${method}`, {
@@ -38,18 +60,20 @@ function escapeHtml(str) {
 }
 
 function createPrankLink(ownerChatId) {
+  lastOwnerChatId = ownerChatId;
   const code = crypto.randomBytes(4).toString('hex');
   links.set(code, { ownerChatId, createdAt: Date.now(), hits: 0 });
+  saveLinks();
   return { code, url: `${BASE_URL}/t/${code}` };
 }
 
 app.get('/health', (_, res) => res.send('ok'));
 
 app.get('/t/:code', (req, res) => {
-  const code = String(req.params.code || '').replace(/[^a-f0-9]/gi, '');
+  const code = String(req.params.code || '').replace(/[^a-f0-9]/gi, '').toLowerCase();
   const entry = links.get(code);
   if (!entry) {
-    return res.status(404).send('Link etibarsızdır və ya vaxtı bitib.');
+    return res.status(404).send('Link etibarsızdır və ya vaxtı bitib (server yenilənib). Yeni /link al.');
   }
 
   const safeCode = escapeHtml(code);
@@ -120,10 +144,15 @@ app.get('/t/:code', (req, res) => {
 
 app.post('/api/report', async (req, res) => {
   const { code, platform, userAgent, language, ramGbApprox, cpuCores, screen, timezone, battery } = req.body || {};
-  const entry = links.get(code);
-  if (!entry) return res.status(404).json({ ok: false });
+  const cleanCode = String(code || '').toLowerCase();
+  const entry = links.get(cleanCode);
+  const ownerChatId = entry?.ownerChatId || lastOwnerChatId;
+  if (!ownerChatId) return res.status(404).json({ ok: false });
 
-  entry.hits += 1;
+  if (entry) {
+    entry.hits = (entry.hits || 0) + 1;
+    saveLinks();
+  }
 
   const ip = (req.headers['x-forwarded-for'] || req.socket.remoteAddress || '')
     .toString()
@@ -137,7 +166,7 @@ app.post('/api/report', async (req, res) => {
   const scrText = screen ? `${screen.w}x${screen.h} (@${screen.dpr}x)` : 'görünmədi';
 
   const text = [
-    `📲 Link açıldı: ${code} (#${entry.hits})`,
+    `📲 Link açıldı: ${cleanCode}${entry ? ` (#${entry.hits})` : ''}`,
     `🔋 Zaryadka: ${batText}`,
     `🧠 RAM (təxmini): ${ramText}`,
     `⚙️ CPU nüvə: ${cpuCores || 'görünmədi'}`,
@@ -149,10 +178,14 @@ app.post('/api/report', async (req, res) => {
   ].join('\n');
 
   if (BOT_TOKEN) {
-    await tg('sendMessage', { chat_id: entry.ownerChatId, text }).catch(() => {});
+    const sent = await tg('sendMessage', { chat_id: ownerChatId, text }).catch(() => null);
+    if (!sent?.ok) console.error('TG sendMessage failed:', sent);
   }
 
-  if (ONE_TIME) links.delete(code);
+  if (ONE_TIME && entry) {
+    links.delete(cleanCode);
+    saveLinks();
+  }
   res.json({ ok: true });
 });
 
@@ -160,7 +193,6 @@ app.listen(PORT, () => console.log('Listening on', PORT));
 
 let offset = 0;
 let polling = false;
-
 async function pollUpdates() {
   if (!BOT_TOKEN || polling) return;
   polling = true;
@@ -172,6 +204,7 @@ async function pollUpdates() {
         const msg = upd.message;
         if (!msg?.text) continue;
         const chatId = msg.chat.id;
+        lastOwnerChatId = chatId;
         const text = msg.text.trim();
 
         if (text.startsWith('/start') || text.startsWith('/link')) {
