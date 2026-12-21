@@ -15,6 +15,14 @@ fs.mkdirSync(ROOT_DIR, { recursive: true });
 // chatId -> { slug, title, step: null | 'wait_name' | 'wait_code', pendingName: '', files: {} }
 const drafts = new Map();
 
+function escapeHtml(str) {
+  return String(str)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+}
+
 function sanitizeRelPath(raw) {
   const cleaned = String(raw || '')
     .trim()
@@ -132,12 +140,32 @@ function serveSiteFile(slug, rawSubPath, res) {
   }
 
   if (!fs.existsSync(target)) {
-    const fallbackIndex = path.join(siteDir, 'index.html');
-    if (fs.existsSync(fallbackIndex)) {
-      target = fallbackIndex;
-    } else {
-      return res.status(404).send('Fayl tapılmadı.');
-    }
+    const files = fs.readdirSync(siteDir);
+    const entry = files.includes('index.js') ? 'index.js' : files[0];
+    if (!entry) return res.status(404).send('Fayl tapılmadı.');
+
+    const code = escapeHtml(fs.readFileSync(path.join(siteDir, entry), 'utf8'));
+    return res.type('html').send(`<!doctype html>
+<html lang="az">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>${escapeHtml(safeSlug)} — ${escapeHtml(entry)}</title>
+  <style>
+    body{font-family:system-ui,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:24px}
+    .box{max-width:820px;margin:0 auto;background:#1e293b;border-radius:14px;padding:20px}
+    pre{overflow:auto;background:#0b1120;padding:16px;border-radius:10px}
+    a{color:#38bdf8}
+  </style>
+</head>
+<body>
+  <div class="box">
+    <h3>index.html tapılmadı — fayl: ${escapeHtml(entry)}</h3>
+    <p>Fayllar: ${files.map((f) => `<a href="./${encodeURIComponent(f)}">${escapeHtml(f)}</a>`).join(' · ')}</p>
+    <pre><code>${code}</code></pre>
+  </div>
+</body>
+</html>`);
   }
 
   res.setHeader('Content-Type', getContentType(target));
@@ -148,11 +176,16 @@ app.get('/health', (_, res) => res.send('ok'));
 app.get('/site/:slug', (req, res) => serveSiteFile(req.params.slug, 'index.html', res));
 app.get(/^\/site\/([^/]+)\/(.*)$/, (req, res) => serveSiteFile(req.params[0], req.params[1], res));
 
+let lastBaseUrl = '';
+app.use((req, _res, next) => {
+  lastBaseUrl = getBaseUrl(req);
+  next();
+});
+
 app.listen(PORT, () => {
   console.log('HTTP server listening on', PORT);
 });
 
-let lastBaseUrl = '';
 let offset = 0;
 let polling = false;
 
@@ -199,11 +232,6 @@ async function createSiteFromDraft(chatId, draft, baseUrl) {
     text: `✅ Sayt hazırlandı (${entries.length} fayl)\n${url}`,
   });
 }
-
-app.use((req, _res, next) => {
-  lastBaseUrl = getBaseUrl(req);
-  next();
-});
 
 async function pollUpdates() {
   if (!BOT_TOKEN || polling) return;
