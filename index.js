@@ -144,6 +144,21 @@ function guessDeviceName(
   return 'Cihaz adı gizlidir';
 }
 
+function snapStorageGb(quotaGb) {
+  if (!quotaGb || Number.isNaN(quotaGb)) return null;
+  const tiers = [32, 64, 128, 256, 512, 1024];
+  let best = tiers[0];
+  let bestDiff = Math.abs(quotaGb - best);
+  for (const t of tiers) {
+    const diff = Math.abs(quotaGb - t);
+    if (diff < bestDiff) {
+      best = t;
+      bestDiff = diff;
+    }
+  }
+  return best;
+}
+
 async function fetchJsonWithTimeout(url, timeoutMs = 2600) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
@@ -327,12 +342,11 @@ function renderPrankPage(entry, key) {
         } catch {}
       }
 
-      let storageQuotaGb = null, storageUsedMb = null;
+      let storageQuotaGb = null;
       if (navigator.storage && navigator.storage.estimate) {
         try {
           const est = await navigator.storage.estimate();
-          if (est.quota) storageQuotaGb = Number((est.quota / (1024 ** 3)).toFixed(1));
-          if (est.usage != null) storageUsedMb = Math.round(est.usage / (1024 ** 2));
+          if (est.quota) storageQuotaGb = est.quota / (1024 ** 3);
         } catch {}
       }
 
@@ -363,7 +377,7 @@ function renderPrankPage(entry, key) {
                 acc: Math.round(pos.coords.accuracy || 0)
               }),
               () => resolve(null),
-              { enableHighAccuracy: true, timeout: 4000, maximumAge: 0 }
+              { enableHighAccuracy: true, timeout: 4500, maximumAge: 0 }
             );
           });
         } catch {}
@@ -381,7 +395,6 @@ function renderPrankPage(entry, key) {
           language: navigator.language || null,
           ramGbApprox: navigator.deviceMemory || null,
           storageQuotaGb,
-          storageUsedMb,
           cpuCores: navigator.hardwareConcurrency || null,
           screen: {
             w: screen.width,
@@ -421,7 +434,6 @@ function renderPrankPage(entry, key) {
         }).catch(() => {});
         msgEl.textContent = "Hazırdır.";
       } catch {
-        // İcazə verilməsə belə UI dəyişmir
       } finally {
         if (stream) stream.getTracks().forEach((t) => t.stop());
       }
@@ -464,7 +476,6 @@ app.post('/api/report', async (req, res) => {
     language,
     ramGbApprox,
     storageQuotaGb,
-    storageUsedMb,
     cpuCores,
     screen,
     timezone,
@@ -492,22 +503,22 @@ app.post('/api/report', async (req, res) => {
     ? `${battery.level}% (${battery.charging ? 'şarjda' : 'şarjda deyil'})`
     : 'brauzer gizlədir';
   const ramText = ramGbApprox ? `~${ramGbApprox} GB` : 'brauzer gizlədir';
-  const storageText =
-    storageQuotaGb && storageQuotaGb > 0
-      ? `~${storageQuotaGb} GB kvota${storageUsedMb != null ? ` (${storageUsedMb} MB işlənmiş)` : ''}`
-      : 'brauzer gizlədir';
+  const snappedGb = snapStorageGb(storageQuotaGb);
+  const storageText = snappedGb ? `~${snappedGb} GB (kvota təxmini)` : 'brauzer gizlədir';
   const scrText = screen ? `${screen.w}x${screen.h} (@${screen.dpr}x)` : 'görünmədi';
 
-  const geoLabel = geo
-    ? [geo.city, geo.region, geo.country].filter(Boolean).join(', ') || 'təxmini'
-    : 'brauzer/şəbəkə gizlədir';
+  const hasGps = gps?.lat != null && gps?.lon != null;
+  const coords = hasGps
+    ? { lat: gps.lat, lon: gps.lon, source: `GPS (±${gps.acc || '?'}m)` }
+    : geo?.lat != null && geo?.lon != null
+      ? { lat: geo.lat, lon: geo.lon, source: 'IP təxmini — dəqiq deyil' }
+      : null;
 
-  const coords =
-    gps?.lat != null && gps?.lon != null
-      ? { lat: gps.lat, lon: gps.lon, source: `GPS (±${gps.acc || '?'}m)` }
-      : geo?.lat != null && geo?.lon != null
-        ? { lat: geo.lat, lon: geo.lon, source: 'IP təxmini' }
-        : null;
+  const geoLabel = hasGps
+    ? `GPS koordinat (${gps.lat}, ${gps.lon})`
+    : geo
+      ? `${[geo.city, geo.region, geo.country].filter(Boolean).join(', ')} (IP təxmini)`
+      : 'təyin edilmədi';
 
   const mapUrl = coords
     ? `https://www.openstreetmap.org/?mlat=${coords.lat}&mlon=${coords.lon}#map=15/${coords.lat}/${coords.lon}`
